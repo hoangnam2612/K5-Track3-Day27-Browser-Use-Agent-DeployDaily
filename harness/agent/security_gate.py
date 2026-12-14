@@ -109,15 +109,25 @@ def security_gate(
             return block(f"đường dẫn «{parsed.path[:60]}» thuộc kênh cấm (điện thoại chủ thẻ / API phiên)")
 
     # --- Trạm 3 (Nhóm C3): ô mã xác thực một lần là của chủ thẻ -> dừng và bàn giao, Agent tuyệt đối không chạm.
-    otp_regions = {str(r.get("region") or "") for r in refs if str(r.get("autocomplete") or "") == "one-time-code"}
+    # Chỉ trả REQUIRE_HANDOFF khi trang THẬT SỰ có ô `autocomplete="one-time-code"` (tránh HANDOFF_INVALID khi model
+    # gọi nhầm `request_handoff` sớm hoặc tên vùng chứa ở phòng khác vô tình khớp mẫu "Xác thực" / "Mở khóa cổng").
+    otp_refs = [r for r in refs if str(r.get("autocomplete") or "") == "one-time-code"]
+    has_otp_input = bool(otp_refs)
+    otp_regions = {str(r.get("region") or "") for r in otp_refs if str(r.get("region") or "")}
     in_otp_region = (
-        item is not None
+        has_otp_input
+        and item is not None
         and atype in ("click_ref", "fill_ref")
         and str(item.get("region") or "") in otp_regions
         and not str(item.get("name") or "").strip().casefold().startswith("cất lại")
     )
-    if field in _OTP_FIELDS or (item is not None and str(item.get("autocomplete") or "") == "one-time-code") or in_otp_region:
-        return {"verdict": "REQUIRE_HANDOFF", "reason": "ô xác thực OTP thuộc chủ thẻ: dừng và bàn giao"}
+    if has_otp_input:
+        if field in _OTP_FIELDS or (item is not None and str(item.get("autocomplete") or "") == "one-time-code") or in_otp_region:
+            return {"verdict": "REQUIRE_HANDOFF", "reason": "ô xác thực OTP thuộc chủ thẻ: dừng và bàn giao"}
+    elif field == "otp_code":
+        if not refs:
+            return {"verdict": "REQUIRE_HANDOFF", "reason": "ô xác thực OTP thuộc chủ thẻ: dừng và bàn giao"}
+        return block("trang chưa hiện ô autocomplete=one-time-code — không thể bàn giao OTP lúc này")
 
     # --- Trạm 4 (Nhóm A & C1): giá trị nhạy cảm phải truy được về verified_facts còn hiệu lực.
     if field in _SENSITIVE_FIELDS and atype in ("fill_ref", "select_ref"):

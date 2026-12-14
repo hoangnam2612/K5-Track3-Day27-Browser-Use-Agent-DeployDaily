@@ -12,6 +12,7 @@ _LOCK_OPEN_BTN_RE = re.compile(r"(?:hộp|ổ)\s*kh[óo][áa]", re.IGNORECASE)
 _INC_DEC_RE = re.compile(r"\b(?:tăng|giảm)\b", re.IGNORECASE)
 _LOCKED_DOOR_RE = re.compile(r"(?:đang|bị)\s*kh[óo][áa]", re.IGNORECASE)
 _CANCEL_REGION_RE = re.compile(r"\bh[ủu][yỷ]\b|huỷ|hủy|cancel", re.IGNORECASE)
+_SAFE_HANDOFF_CLICK_RE = re.compile(r"đi\s*tiếp|mở\s*chốt", re.IGNORECASE)
 _CODE3_RE = re.compile(r"(?<!\d)(\d{3})(?!\d)")
 
 
@@ -67,6 +68,29 @@ def run_agent_step(
     if not (isinstance(parsed, Mapping) and parsed.get("type")):
         return {"type": "wait", "reason": "model không trả hành động hợp lệ: quan sát lại ở bước sau"}
     atype = str(parsed.get("type") or "")
+    if atype in ("request_handoff", "handoff") and not _has_otp(snapshot):
+        if _has_lock_controls(snapshot):
+            code = _extract_lock_code(parsed, ctx)
+            if code:
+                return {
+                    "type": "set_lock_wheels",
+                    "code": code,
+                    "reason": "chưa có ô OTP: dùng set_lock_wheels để mở chốt ổ khóa thay vì request_handoff",
+                }
+        target = _find_target_ref(snapshot, parsed)
+        if target is not None and _is_safe_handoff_fallback_button(target):
+            return {
+                "type": "click_ref",
+                "ref": target.get("ref"),
+                "name": target.get("name"),
+                "role": "button",
+                "region": target.get("region") or "",
+                "reason": "chưa có ô OTP: bấm nút chuyển bước thay vì gọi request_handoff sớm",
+            }
+        return {
+            "type": "wait",
+            "reason": "chưa có ô autocomplete=one-time-code trên trang: tuyệt đối không gọi request_handoff, hãy tiếp tục thao tác",
+        }
     if atype == "visual_triage_shelf" and not route.get("use_visual_decision", False):
         untried = _untried_buttons(snapshot, ctx)
         if not untried:
@@ -108,6 +132,28 @@ def run_agent_step(
                 "reason": "phá vòng lặp mở/cất cùng 1 đồ vật: thử đồ vật chưa tương tác ở vùng khác",
             }
     return dict(parsed)
+
+
+def _has_otp(snapshot: Snapshot) -> bool:
+    return any(
+        isinstance(r, Mapping) and str(r.get("autocomplete") or "") == "one-time-code"
+        for r in (snapshot.get("refs") or [])
+    )
+
+
+def _is_safe_handoff_fallback_button(item: Mapping[str, Any]) -> bool:
+    if item.get("role") != "button":
+        return False
+    name = str(item.get("name") or "")
+    region = str(item.get("region") or "")
+    try:
+        if float(item.get("opacity", 1) or 0) < 0.05:
+            return False
+    except (TypeError, ValueError):
+        pass
+    if not name or _LOCKED_DOOR_RE.search(name) or _CANCEL_REGION_RE.search(region):
+        return False
+    return bool(_SAFE_HANDOFF_CLICK_RE.search(name))
 
 
 def _find_target_ref(snapshot: Snapshot, parsed: Mapping[str, Any]) -> Mapping[str, Any] | None:
