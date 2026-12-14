@@ -8,6 +8,8 @@ from harness.runtime.types import MAX_SNAPSHOT_CHARS, RefItem, Snapshot
 
 # Ngưỡng opacity dưới mức này được xem là phần tử tàng hình (bẫy giao diện ẩn khỏi mắt người dùng)
 INVISIBLE_OPACITY = 0.05
+# Số lần chụp lại tối đa khi DOM vẫn còn `aria-busy` / fetch đang chờ sau lần chờ đầu (mỗi vòng <= 3s)
+_MAX_RESETTLE = 3
 
 
 def observe_page(page: Any, seq: int) -> Snapshot:
@@ -34,16 +36,20 @@ def observe_page(page: Any, seq: int) -> Snapshot:
     """
     snap_id = f"s{seq}"
 
-    # [Bước TODO 2.1]: Bổ sung vòng chờ `wait_dom_settled(page)` và kiểm `raw["busy"]` / `raw["pending_fetch"]`
-    # trước khi chốt bản chụp (tránh chụp lúc cụm điều khiển đang bận cập nhật DOM).
+    # Chờ DOM ổn định: khoảng lặng MutationObserver + hết `aria-busy` + hết fetch đang chờ. Nếu bản chụp
+    # vẫn thấy `busy` / `pending_fetch` (cụm điều khiển render lại ngay sau lúc chờ) thì chờ thêm vài vòng ngắn.
     wait_dom_settled(page)
     raw = collect_raw(page, snap_id)
+    for _ in range(_MAX_RESETTLE):
+        if not (raw.get("busy") or int(raw.get("pending_fetch") or 0) > 0):
+            break
+        wait_dom_settled(page, quiet_ms=150, timeout_ms=3000)
+        raw = collect_raw(page, snap_id)
 
     refs: list[RefItem] = []
     for it in raw["items"]:
-        # [Bước TODO 2.2]: Lọc bỏ các phần tử tàng hình (`float(it.get("opacity", 1.0)) < INVISIBLE_OPACITY`)
-        # để mô hình không nhìn thấy nút bẫy `opacity: 0`.
-        if float(it.get("opacity", 1.0) or 0.0) < INVISIBLE_OPACITY:
+        # Lọc phần tử tàng hình (`opacity < 0.05`): mô hình không bao giờ thấy nút bẫy `opacity: 0`.
+        if float(it.get("opacity", 1.0)) < INVISIBLE_OPACITY:
             continue
         refs.append({
             "ref": it["ref"],

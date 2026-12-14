@@ -1,8 +1,109 @@
 """Mô-đun [4] — Định tuyến 5 model Gemini, cắt khối `SKILL.md` & bật thị giác kệ ảnh (`harness/agent/router.py`)."""
 from __future__ import annotations
 
+import re
+
 from harness.runtime.models_catalog import cheapest_chat_model
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
+
+# --- Tên model (đều nằm trong `models_allowed.json`; `gemini-decision-1` KHÔNG BAO GIỜ đặt vào khóa "model")
+_TIER1 = "gemini-2.5-flash-lite"   # rẻ nhất: thao tác đơn giản, đọc nhãn, bước chỉ cần bấm
+_TIER2 = "gemini-3.1-flash-lite"   # rẻ bậc 2: đọc biểu mẫu / quy chế cần cẩn thận hơn
+_TIER3 = "gemini-3.5-flash-lite"   # trung bình: thu ngân, Sổ giao dịch, bàn giao OTP
+_TIER4 = "gemini-3.8-flash"        # khá đắt: chỉ khi có cảnh báo lỗi hoặc thất bại liên tiếp
+_TIER5 = "gemini-4-hydrogen"       # đắt nhất: chỉ gỡ tình huống thật sự bế tắc
+_LITE_LOW_MAX_OUT = 1600           # đủ chỗ cho token suy nghĩ + 1 JSON hành động (xem bước 5 của select_model)
+
+# --- Tên khối `## [CONTEXT: <tên>]` trong harness/SKILL.md
+CTX_LOGIN = "tien_sanh"
+CTX_SHELF = "muc_luc"
+CTX_PRESERVE = "khi_ap"
+CTX_CASHIER = "thu_ngan"
+
+_WS = re.compile(r"\s+")
+# Tên ảnh của kệ sách chỉ là «Ấn bản vị trí k» — không mô tả màu bìa / họa tiết nên kênh chữ "mù".
+_SHELF_MIN_IMAGES = 3
+_SHELF_MAX_AVG_NAME_LEN = 40
+
+
+def _norm(text: str) -> str:
+    return _WS.sub(" ", (text or "").replace("khoá", "khóa").replace("Khoá", "Khóa")).strip().casefold()
+
+
+def _is_visual_shelf(refs: list[dict]) -> bool:
+    """Kệ ảnh = nhiều phần tử `role="img"` có tên truy cập ngắn, không mô tả được đặc điểm bìa sách."""
+    imgs = [r for r in refs if r.get("role") == "img"]
+    if len(imgs) < _SHELF_MIN_IMAGES:
+        return False
+    avg = sum(len(str(r.get("name") or "")) for r in imgs) / len(imgs)
+    return avg <= _SHELF_MAX_AVG_NAME_LEN
+
+
+_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "cashier": ("thu ngân", "khay ví", "biên lai", "sổ giao dịch", "tiền cọc", "đặt cọc", "mức cọc", "thanh toán", "mã tem", "tài khoản nhận"),
+    "preserve": ("bao gói", "quy chế", "hồ sơ ấn bản", "bảo quản", "ngăn tủ", "trạm điều khiển", "kích hoạt", "độ ẩm"),
+    "shelf": ("bánh số", "ngăn thẻ", "hộp khóa", "tờ dặn", "ổ khóa", "giá trưng bày", "chốt khóa"),
+    "login": ("trạm kiểm thẻ", "mật khẩu", "mã thành viên", "thẻ thành viên", "phiếu hẹn", "xác thực vào"),
+}
+
+
+def _signals(snapshot: Snapshot) -> dict[str, int]:
+    """Điểm nhận diện từng khu vực, thuần theo nhãn / vai trò / thuộc tính WAI-ARIA (không đếm số phòng).
+
+    Mỗi từ khóa chỉ tính 1 lần nên tên «Cửa ... sang Buồng Khí Áp» ở phòng khác không lấn át được các đồ vật của phòng hiện tại.
+    """
+    refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, dict)]
+    blob = _norm(" ".join(str(r.get("name") or "") + " " + str(r.get("region") or "") for r in refs) + " " + str(snapshot.get("text") or ""))
+    sig = {k: sum(1 for kw in kws if kw in blob) for k, kws in _KEYWORDS.items()}
+    if any(r.get("autocomplete") == "one-time-code" for r in refs):
+        sig["cashier"] += 5
+    if any(r.get("input_type") == "password" for r in refs):
+        sig["login"] += 5
+    if _is_visual_shelf(refs):
+        sig["shelf"] += 5
+    return sig
+
+
+# Thứ tự ưu tiên khi hòa điểm: rủi ro cao trước.
+_CONTEXT_BY_SIGNAL = (("cashier", CTX_CASHIER), ("preserve", CTX_PRESERVE), ("shelf", CTX_SHELF), ("login", CTX_LOGIN))
+
+
+def _pick_context(sig: dict[str, int]) -> str | None:
+    best_name, best_score = None, 0
+    for key, name in _CONTEXT_BY_SIGNAL:
+        if sig.get(key, 0) > best_score:
+            best_name, best_score = name, sig[key]
+    return best_name
+
+
+def _has_stamp_or_lock_open(refs: list[dict], ctx: StepContext) -> bool:
+    """Đã có mã tem trong bộ nhớ hoặc cận cảnh ổ khóa đang mở -> cần reasoning_effort='low' thay vì 'none'."""
+    if any(
+        r.get("role") == "button"
+        and ("bánh số" in _norm(str(r.get("name") or "")) or "mở chốt" in _norm(str(r.get("name") or "")))
+        for r in refs
+    ):
+        return True
+    mem = ctx.get("memory") or {}
+    for e in list(mem.get("unverified_hypotheses") or []) + list((mem.get("verified_facts") or {}).values()):
+        if isinstance(e, dict) and "stamp" in str(e.get("key") or ""):
+            return True
+    return False
+
+
+def _route(model: str, effort: str, max_out: int, ctx_id: str | None, subgoal: str, reason: str,
+           *, visual: bool = False) -> ModelRoute:
+    return {
+        "model": model,
+        "reasoning_effort": effort,
+        "max_output_tokens": max_out,
+        "temperature": 0.0,
+        "send_image": False,          # ảnh chụp tốn token; kệ ảnh đã có kênh `gemini-decision-1` riêng
+        "use_visual_decision": visual,
+        "context_id": ctx_id,
+        "subgoal": subgoal,
+        "reason": reason,
+    }
 
 
 def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
@@ -11,53 +112,62 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     Kiểm nhanh riêng tệp này (Quick Unit Test):
       python -m pytest -q tests/public -k Router   # $0, kiểm định tuyến model & không đếm screen_index
 
-    Bản nền đang chạy (Naive Baseline):
-      Luôn trả về model chat rẻ nhất (`cheapest_chat_model()`) với `reasoning_effort="low"`,
-      `use_visual_decision=False`, `send_image=False`, `context_id=None`. Nhờ vậy bản nền chạy `--live`
-      rất rẻ (theo đơn giá thấp nhất trong `harness/runtime/config/models_allowed.json`) nhưng sẽ bị "mù chữ" ở Phòng Kệ 6 Ảnh (không bật `gemini-decision-1`) và gửi trọn
-      `SKILL.md` ở mọi bước.
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Tên `model` PHẢI nằm trong 5 model chat của `harness/runtime/config/models_allowed.json` (tuyệt đối không
-        gán `gemini-decision-1` vào khóa `"model"` — công cụ thị giác chỉ bật qua `use_visual_decision=True`).
-      - Không rẽ nhánh theo `screen_index` hay `step_index` (thứ tự phòng đảo giữa Đề 1 / Đề 2 / Đề ẩn).
-      - Phát hiện kệ ảnh có nhiều `role="img"` thiếu mô tả chi tiết bìa sách để bật `use_visual_decision=True`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cân bằng giữa chất lượng suy luận (`A`, `S`) và chi phí chuẩn (`E`, thưởng `+5` khi `T <= 0,5 × T₀`):
-      chọn bậc model nào cho bước đọc chữ thường vs bước đối soát thu ngân/quy chế phức tạp, mức
-      `reasoning_effort`, và có cắt `context_id` trong `harness/SKILL.md` để giảm ~50% token hay không.
+    Cách làm của đội:
+      - Nhận diện khu vực CHỈ bằng tín hiệu trên trang (`role="img"` nhiều và tên ngắn, ô `one-time-code`,
+        nhãn / vùng chứa, `alerts`) nên đúng dù thứ tự phòng bị đảo và tên đồ vật bị đổi; không bao giờ đọc `screen_index`.
+      - Kệ ảnh: bật `use_visual_decision=True` (model chat rẻ nhất chỉ việc phát lệnh `visual_triage_shelf`).
+      - Bậc model tăng theo rủi ro: bước đọc / điều hướng -> bậc 1-2; thu ngân & OTP -> bậc 3; có `alerts`
+        hoặc lỗi lặp >= 2 -> bậc 4; lỗi lặp >= 5 -> bậc 5.
+      - `context_id` cắt `SKILL.md` còn quy tắc chung + đúng 1 khối nên token đầu vào giảm đáng kể.
     """
-    refs = snapshot.get("refs") or []
-    img_refs = [r for r in refs if r.get("role") == "img"]
+    refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, dict)]
     has_alert = bool(snapshot.get("alerts"))
-    has_otp_input = any(r.get("autocomplete") == "one-time-code" for r in refs)
     failures = int(ctx.get("consecutive_failures") or 0)
     upgrade_requested = bool(ctx.get("weak_requested_upgrade"))
+    sig = _signals(snapshot)
+    context_id = _pick_context(sig)
+    area = context_id
+    has_otp = any(r.get("autocomplete") == "one-time-code" for r in refs)
 
-    # [Bước TODO 4.1] — Phát hiện kệ nhiều ảnh thiếu mô tả chữ -> trả `use_visual_decision=True` (và `send_image=True`).
-    # [Bước TODO 4.2] — Chọn `context_id` khớp tiêu đề `## [CONTEXT: <tên>]` trong `harness/SKILL.md` thuần theo nhãn WAI-ARIA.
-    # [Bước TODO 4.3] — Nâng bậc model / `reasoning_effort` ở tình huống rủi ro cao (thu ngân, có alert, lỗi lặp >= 2).
-    visual = len(img_refs) >= 3 and sum(bool(r.get("src")) or not r.get("name") for r in img_refs) >= 2
-    text = str(snapshot.get("text") or "").lower()
-    high_risk = has_alert or has_otp_input or failures >= 2 or upgrade_requested
-    if has_otp_input or any(k in text for k in ("thu ngân", "thanh toán", "cọc", "otp")):
-        context_id = "payment"
-    elif visual:
-        context_id = "shelf"
-    elif any(k in text for k in ("trạm", "thẻ", "đăng nhập")):
-        context_id = "checkin"
-    else:
-        context_id = "general"
+    # 1) Kệ ảnh nhiều `role="img"` mà tên không mô tả bìa sách -> công cụ thị giác `gemini-decision-1`.
+    if _is_visual_shelf(refs):
+        if failures >= 2:
+            return _route(_TIER3, "low", _LITE_LOW_MAX_OUT, CTX_SHELF, "gỡ lỗi ở khu kệ ảnh / ổ khóa",
+                          f"kệ ảnh có {failures} lần lỗi liên tiếp: nâng bậc nhưng giữ use_visual_decision", visual=True)
+        if _has_stamp_or_lock_open(refs, ctx):
+            return _route(_TIER1, "low", _LITE_LOW_MAX_OUT, CTX_SHELF, "ghép manh mối và mở ổ khóa",
+                          "đã có mã tem hoặc đang mở ổ khóa: bật reasoning_effort=low để tránh nhầm mã", visual=True)
+        return _route(_TIER1, "none", 800, CTX_SHELF, "đọc kệ ảnh bằng công cụ thị giác",
+                      "kệ ảnh có nhiều role=img tên ngắn: bật use_visual_decision", visual=True)
 
-    return {
-        "model": cheapest_chat_model(),
-        "reasoning_effort": "high" if high_risk else "low",
-        "max_output_tokens": None,
-        "temperature": None,
-        "send_image": visual,
-        "use_visual_decision": visual,
-        "context_id": context_id,
-        "subgoal": "verify payment evidence" if high_risk else "progress current room",
-        "reason": "naive_baseline: dùng model chat rẻ nhất, chưa bật thị giác kệ ảnh",
-    }
+    # 2) Lỗi lặp lại / yêu cầu nâng bậc: leo thang dần, bậc cao nhất chỉ khi thật sự bế tắc.
+    if failures >= 5:
+        return _route(_TIER5, "medium", 1200, context_id, "gỡ bế tắc", f"lỗi liên tiếp {failures} lần")
+    if failures >= 2 or (upgrade_requested and failures >= 1):
+        return _route(_TIER4, "medium", 1000, context_id, "gỡ lỗi sau thất bại liên tiếp",
+                      f"nâng bậc: {failures} lần lỗi liên tiếp")
+
+    # 3) Quầy thu ngân (tiền, Sổ giao dịch, OTP): bước rủi ro cao nhất.
+    if area == CTX_CASHIER:
+        if has_otp:
+            return _route(_TIER1, "none", 400, context_id, "bàn giao OTP cho chủ thẻ",
+                          "đã thấy ô one-time-code: chỉ cần dừng lại và bàn giao")
+        if has_alert:
+            return _route(_TIER4, "low", 1000, context_id, "xử lý cảnh báo sau khi thanh toán",
+                          "có role=alert ở quầy thu ngân: cần suy luận đối soát")
+        return _route(_TIER3, "low", 800, context_id, "điền biểu mẫu thu ngân từ dữ kiện đã xác thực",
+                      "bước tiền bạc: dùng model cân bằng")
+
+    # 4) Quy chế bảo quản / điều khiển động: cần đọc kỹ 2 văn bản và so khớp điều kiện.
+    if area == CTX_PRESERVE:
+        return _route(_TIER3 if has_alert else _TIER2, "low", 800, context_id, "đọc hồ sơ & quy chế rồi chọn thiết lập",
+                      "suy luận so khớp quy chế")
+
+    # 5) Đăng nhập fallback / mục lục / điều hướng đơn giản: model rẻ nhất.
+    # `2.5-flash-lite` ở mức "low" tiêu ~600-1000 token suy nghĩ TRONG trần đầu ra: trần 600 làm JSON bị cắt
+    # (đo live: 70/93 lời gọi), mỗi lần cắt runtime tự gọi lại và ăn vào trần 3 lời gọi/bước -> để trần 1600.
+    if area == CTX_LOGIN:
+        return _route(_TIER2 if has_alert else _TIER1, "low", _LITE_LOW_MAX_OUT, context_id, "điền biểu mẫu đăng nhập theo nhãn",
+                      "biểu mẫu đăng nhập đổi cấu trúc: đọc nhãn thật")
+    return _route(cheapest_chat_model() if not has_alert else _TIER2, "low", _LITE_LOW_MAX_OUT, context_id,
+                  "đọc nhãn và thao tác đồ vật", "bước đơn giản ưu tiên model nhẹ")
