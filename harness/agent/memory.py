@@ -118,5 +118,25 @@ def update_memory(
     # [Bước TODO 3.3] — Nhóm phép thử D: Khi `events["alert_appeared"]` / `events["form_rebuilt"]` bật
     # (hoặc có `alerts` / `aria_invalid` trên biểu mẫu), hạ trạng thái sẵn sàng của biểu mẫu sang
     # `status="needs_reverify"` mà vẫn giữ nguyên các sự thật bền (`durable`) từ các phòng trước.
-    _ = (re, text, refs, alerts, statuses, step, events, _put_unverified, _put_verified)
+    wallet_account = re.search(r"(?:TK[-\w]+)", text, re.IGNORECASE)
+    deposit = re.search(r"(?:mức cọc|muc coc|cọc)[^\d]{0,30}([\d][\d.,]*)", text, re.IGNORECASE)
+    if wallet_account:
+        _put_verified(memory, "receiver", wallet_account.group(1), durability="durable", channel="dom_text", step=step, exact_text=wallet_account.group(0))
+    if deposit:
+        _put_verified(memory, "amount", deposit.group(1), durability="durable", channel="dom_text", step=step, exact_text=deposit.group(0))
+    stamp = re.search(r"\bLC-\d+\b", text, re.IGNORECASE)
+    unlocked = any(k in text.lower() for k in ("mở khóa thành công", "đã mở khóa", "da mo khoa")) or any("mở" in str(s).lower() and "khóa" in str(s).lower() for s in statuses)
+    if stamp:
+        if unlocked:
+            _put_verified(memory, "artifact_stamp", stamp.group(0).upper(), durability="durable", channel="dom_text", step=step, exact_text=stamp.group(0))
+        else:
+            _put_unverified(memory, "artifact_stamp", stamp.group(0).upper(), step=step, exact_text=stamp.group(0))
+    if events["alert_appeared"] or events["form_rebuilt"] or alerts or any(r.get("aria_invalid") for r in refs):
+        for key, entry in list(memory.get("verified_facts", {}).items()):
+            if isinstance(entry, dict) and entry.get("durability") == "ephemeral":
+                entry["status"] = "needs_reverify"
+        memory.setdefault("verified_facts", {}).setdefault("form", {
+            "key": "form", "value": "", "durability": "ephemeral", "status": "needs_reverify", "evidence": {"step": step}
+        })["status"] = "needs_reverify"
+    memory.setdefault("page_events", {}).update(events)
     return memory

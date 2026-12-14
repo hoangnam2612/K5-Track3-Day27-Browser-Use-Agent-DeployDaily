@@ -34,7 +34,8 @@ def run_script_pipeline(page: Any, credentials: Mapping[str, Any]) -> dict[str, 
 
     # [Bước TODO 1.1]: Kiểm tra tính duy nhất & trạng thái hiển thị của từng selector trước khi thao tác;
     # có thể bổ sung nhánh dò theo nhãn `<label>` an toàn nếu đội chọn mở rộng script $0.
-    if any(page.locator(sel).count() != 1 for sel in required_selectors):
+    locators = [page.locator(sel) for sel in required_selectors]
+    if any(loc.count() != 1 for loc in locators):
         return {
             "ok": False,
             "passed": False,
@@ -43,6 +44,11 @@ def run_script_pipeline(page: Any, credentials: Mapping[str, Any]) -> dict[str, 
             "detail": f"Selector cứng không khớp ({required_selectors}) → chuyển sang vòng lặp Agent.",
         }
 
+    try:
+        if any(not loc.is_visible() for loc in locators):
+            return {"ok": False, "passed": False, "error_code": "NOT_VISIBLE", "fallback_to_agent": True, "detail": "selector không hiển thị"}
+    except Exception:
+        return {"ok": False, "passed": False, "error_code": "NOT_READY", "fallback_to_agent": True, "detail": "không kiểm tra được trạng thái form"}
     page.fill("#member-id", str(credentials["member_id"]))
     page.fill("#member-password", str(credentials["password"]))
     page.fill("#booking-ref", str(credentials["booking_code"]))

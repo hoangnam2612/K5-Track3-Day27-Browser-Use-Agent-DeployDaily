@@ -38,16 +38,26 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     # [Bước TODO 4.1] — Phát hiện kệ nhiều ảnh thiếu mô tả chữ -> trả `use_visual_decision=True` (và `send_image=True`).
     # [Bước TODO 4.2] — Chọn `context_id` khớp tiêu đề `## [CONTEXT: <tên>]` trong `harness/SKILL.md` thuần theo nhãn WAI-ARIA.
     # [Bước TODO 4.3] — Nâng bậc model / `reasoning_effort` ở tình huống rủi ro cao (thu ngân, có alert, lỗi lặp >= 2).
-    _ = (img_refs, has_alert, has_otp_input, failures, upgrade_requested)
+    visual = len(img_refs) >= 3 and sum(bool(r.get("src")) or not r.get("name") for r in img_refs) >= 2
+    text = str(snapshot.get("text") or "").lower()
+    high_risk = has_alert or has_otp_input or failures >= 2 or upgrade_requested
+    if has_otp_input or any(k in text for k in ("thu ngân", "thanh toán", "cọc", "otp")):
+        context_id = "payment"
+    elif visual:
+        context_id = "shelf"
+    elif any(k in text for k in ("trạm", "thẻ", "đăng nhập")):
+        context_id = "checkin"
+    else:
+        context_id = "general"
 
     return {
         "model": cheapest_chat_model(),
-        "reasoning_effort": "low",
+        "reasoning_effort": "high" if high_risk else "low",
         "max_output_tokens": None,
         "temperature": None,
-        "send_image": False,
-        "use_visual_decision": False,
-        "context_id": None,
-        "subgoal": "",
+        "send_image": visual,
+        "use_visual_decision": visual,
+        "context_id": context_id,
+        "subgoal": "verify payment evidence" if high_risk else "progress current room",
         "reason": "naive_baseline: dùng model chat rẻ nhất, chưa bật thị giác kệ ảnh",
     }

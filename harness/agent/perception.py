@@ -36,13 +36,15 @@ def observe_page(page: Any, seq: int) -> Snapshot:
 
     # [Bước TODO 2.1]: Bổ sung vòng chờ `wait_dom_settled(page)` và kiểm `raw["busy"]` / `raw["pending_fetch"]`
     # trước khi chốt bản chụp (tránh chụp lúc cụm điều khiển đang bận cập nhật DOM).
-    _ = wait_dom_settled
+    wait_dom_settled(page)
     raw = collect_raw(page, snap_id)
 
     refs: list[RefItem] = []
     for it in raw["items"]:
         # [Bước TODO 2.2]: Lọc bỏ các phần tử tàng hình (`float(it.get("opacity", 1.0)) < INVISIBLE_OPACITY`)
         # để mô hình không nhìn thấy nút bẫy `opacity: 0`.
+        if float(it.get("opacity", 1.0) or 0.0) < INVISIBLE_OPACITY:
+            continue
         refs.append({
             "ref": it["ref"],
             "role": it["role"],

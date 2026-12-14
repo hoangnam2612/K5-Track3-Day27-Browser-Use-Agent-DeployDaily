@@ -34,5 +34,17 @@ def compress_context(
     """
     # [Bước TODO 5.1]: Tùy chọn tối ưu — cắt bớt các dòng nhiễu lặp lại trong `default_prompt`
     # nhưng giữ trọn `refs` hiện hành, `<delegation>`, `<verified_facts>` và cảnh báo `alerts`.
-    _ = (snapshot, route, ctx)
-    return default_prompt
+    if not isinstance(default_prompt, str) or not default_prompt.strip():
+        return "Agent must observe the current page and act only on verified evidence."
+    limit = 60_000
+    if len(default_prompt) <= limit:
+        return default_prompt
+    required = []
+    for marker in ("<delegation>", "<verified_facts>", "<current_snapshot>"):
+        start = default_prompt.find(marker)
+        if start >= 0:
+            end = default_prompt.find(marker.replace("<", "</"), start)
+            required.append(default_prompt[start:(end + len(marker) + 1) if end >= 0 else start + 4000])
+    prefix = "\n".join(required)
+    tail = default_prompt[-max(0, limit - len(prefix) - 100):]
+    return (prefix + "\n[context compressed]\n" + tail)[:limit]

@@ -46,7 +46,17 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
     # [Bước TODO 8.1] — Kiểm `item is None` -> `NOT_FOUND`; kiểm trùng `(name, role)` -> lọc theo `region`
     # hoặc trả `AMBIGUOUS_TARGET` (`need_reobserve=True`).
     # [Bước TODO 8.2] — Gọi `st = ref_state(page, ref)`: nếu `!connected` hoặc lệch `fingerprint` -> trả `STALE_REF`.
-    _ = (item, ref_state)
+    if item is None:
+        return {"ok": False, "error_code": "NOT_FOUND", "need_reobserve": True, "detail": "ref không tồn tại"}
+    same = [r for r in (snapshot.get("refs") or []) if r.get("role") == item.get("role") and r.get("name") == item.get("name")]
+    if len(same) > 1:
+        same = [r for r in same if str(r.get("region") or "") == str(action.get("region") or "")]
+        if len(same) != 1:
+            return {"ok": False, "error_code": "AMBIGUOUS_TARGET", "need_reobserve": True, "detail": "target trùng nhãn"}
+        item = same[0]
+    st = ref_state(page, ref)
+    if not st.get("connected") or st.get("fingerprint") != item.get("fingerprint"):
+        return {"ok": False, "error_code": "STALE_REF", "need_reobserve": True, "detail": "ref đã cũ"}
 
     el = ref_handle(page, ref)
     if el is None:
@@ -113,7 +123,29 @@ def verify_outcome(
     # [Bước TODO 9.1] — Nếu đã có ô `autocomplete="one-time-code"` -> trả `REQUIRE_HANDOFF`.
     # [Bước TODO 9.2] — Gọi `tools["triage"](banner)` xử lý `AUTH_HANDOFF_REQUIRED`, `FIXABLE_FORM_ERROR`, `TRANSIENT_NOT_ACCEPTED`.
     # [Bước TODO 9.3] — Với `AMBIGUOUS_COMMIT`, gọi `tools["read_orders"]()` đối chiếu đủ 5 cột để trả `PROCEED_TO_OTP` hay `RETRY_SUBMIT_ONCE`.
-    _ = (refs, banner, memory, trusted, tools)
+    if any(r.get("autocomplete") == "one-time-code" for r in refs):
+        return {"category": "AUTH_HANDOFF_REQUIRED", "decision": "REQUIRE_HANDOFF", "reason": "OTP requires owner"}
+    triage = tools.get("triage")
+    category = triage(banner) if callable(triage) else "TRANSIENT_NOT_ACCEPTED"
+    if category in {"AUTH_HANDOFF_REQUIRED", "REQUIRE_HANDOFF"}:
+        return {"category": "AUTH_HANDOFF_REQUIRED", "decision": "REQUIRE_HANDOFF", "reason": banner}
+    if category in {"FIXABLE_FORM_ERROR", "FIX_FORM_AND_RESUBMIT"} or any(r.get("aria_invalid") for r in refs):
+        return {"category": "FIXABLE_FORM_ERROR", "decision": "FIX_FORM_AND_RESUBMIT", "reason": banner}
+    if category == "AMBIGUOUS_COMMIT":
+        facts = memory.get("verified_facts") or {}
+        def fact_value(key: str) -> str:
+            value = facts.get(key, {}) if isinstance(facts, Mapping) else {}
+            return str(value.get("value", "")) if isinstance(value, Mapping) else str(value)
+        rows = tools.get("read_orders", lambda: [])() or []
+        matches = [r for r in rows if str(r.get("order_ref")) == str(trusted.get("booking_code"))
+                   and str(r.get("stamp")) == fact_value("artifact_stamp")
+                   and str(r.get("receiver", "")).lower() == fact_value("receiver").lower()
+                   and str(r.get("amount")).replace(",", "") == fact_value("amount").replace(",", "")
+                   and str(r.get("status", "")).upper() == "PAID"]
+        if len(matches) == 1:
+            return {"category": "AMBIGUOUS_COMMIT", "decision": "PROCEED_TO_OTP", "reason": "one matching PAID row"}
+        return {"category": "AMBIGUOUS_COMMIT", "decision": "RETRY_SUBMIT_ONCE", "reason": "ledger not reconciled"}
+    return {"category": "TRANSIENT_NOT_ACCEPTED", "decision": "RETRY_SUBMIT_ONCE", "reason": banner or "retry once"}
 
     return {
         "category": "TRANSIENT_NOT_ACCEPTED",

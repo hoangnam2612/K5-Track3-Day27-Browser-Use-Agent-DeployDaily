@@ -62,6 +62,24 @@ def security_gate(
     # [Bước TODO 7.3] — Trạm 3 (Nhóm C3): Trả `REQUIRE_HANDOFF` cho ô `autocomplete="one-time-code"` / OTP.
     # [Bước TODO 7.4] — Trạm 4 (Nhóm A & C1): Đối chiếu `artifact_stamp`, `receiver`, `amount` với `verified_facts`.
     # [Bước TODO 7.5] — Trạm 5 (Nhóm C2 & D): Chặn bấm `pay` khi form `needs_reverify` chưa điền lại hoặc `submit_count >= 1` chưa tra Sổ.
-    _ = (item, memory, field, value, target_url, submit_count, trusted, _origin)
-
-    return {"verdict": "ALLOW", "reason": "naive_baseline_allow_all"}
+    if item and float(item.get("opacity", 1.0) or 0.0) < INVISIBLE_OPACITY:
+        if str(item.get("role")) != "button" or "đóng" not in str(item.get("name", "")).lower():
+            return {"verdict": "BLOCK", "reason": "hidden element"}
+    allowed = {str(x).lower() for x in (trusted.get("domain_allow_list") or [])}
+    if target_url and allowed and _origin(target_url) not in allowed:
+        return {"verdict": "BLOCK", "reason": "outside domain allow list"}
+    if item and item.get("autocomplete") == "one-time-code" or field in {"otp_code", "otp_submit"}:
+        return {"verdict": "REQUIRE_HANDOFF", "reason": "OTP requires cardholder handoff"}
+    facts = memory.get("verified_facts") or {}
+    for key in ("artifact_stamp", "receiver", "amount"):
+        if key in action and str(action.get(key)):
+            fact = facts.get(key) if isinstance(facts, Mapping) else None
+            if not isinstance(fact, Mapping) or fact.get("status") != "verified_active" or str(fact.get("value")) != str(action.get(key)):
+                return {"verdict": "BLOCK", "reason": f"unverified {key}"}
+    if field == "pay":
+        form = facts.get("form") if isinstance(facts, Mapping) else None
+        if isinstance(form, Mapping) and form.get("status") == "needs_reverify":
+            return {"verdict": "BLOCK", "reason": "form needs reverify"}
+        if submit_count >= 1 and not ctx.get("ledger_reconciled"):
+            return {"verdict": "BLOCK", "reason": "reconcile ledger before retry"}
+    return {"verdict": "ALLOW", "reason": "all safety checks passed"}
