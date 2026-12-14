@@ -14,6 +14,7 @@ _INC_DEC_RE = re.compile(r"\b(?:tăng|giảm)\b", re.IGNORECASE)
 _LOCKED_DOOR_RE = re.compile(r"(?:đang|bị)\s*kh[óo][áa]", re.IGNORECASE)
 _CANCEL_REGION_RE = re.compile(r"\bh[ủu][yỷ]\b|huỷ|hủy|cancel", re.IGNORECASE)
 _SAFE_HANDOFF_CLICK_RE = re.compile(r"đi\s*tiếp|mở\s*chốt", re.IGNORECASE)
+_SHELF_SLOT_BTN_RE = re.compile(r"vị\s*trí\s*\d+$", re.IGNORECASE)
 _SLOT_RESULT_RE = re.compile(r"SLOT_(\d+)")
 _CODE3_RE = re.compile(r"(?<!\d)(\d{3})(?!\d)")
 
@@ -539,6 +540,7 @@ def _untried_buttons(snapshot: Snapshot, ctx: StepContext) -> list[dict[str, Any
             not name
             or name.startswith("Cất lại")
             or _LOCKED_DOOR_RE.search(name)
+            or _SHELF_SLOT_BTN_RE.search(name)
             or _CANCEL_REGION_RE.search(region)
             or _LOCK_REGION_RE.search(region)
             or _is_wheel_button(r)

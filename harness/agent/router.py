@@ -136,14 +136,14 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     # 1) Kệ ảnh nhiều `role="img"` mà tên không mô tả bìa sách -> công cụ thị giác `gemini-decision-1`.
     if _is_visual_shelf(refs):
         if failures >= 4:
-            return _route(_TIER4, "low", _LITE_LOW_MAX_OUT, CTX_SHELF, "gỡ bế tắc ở khu kệ ảnh / ổ khóa",
+            return _route(_TIER4, "low", 1000, CTX_SHELF, "gỡ bế tắc ở khu kệ ảnh / ổ khóa",
                           f"kệ ảnh có {failures} lần lỗi liên tiếp: nâng bậc 4 nhưng giữ use_visual_decision", visual=True)
         if failures >= 2 or has_alert:
-            return _route(_TIER3, "low", _LITE_LOW_MAX_OUT, CTX_SHELF, "gỡ lỗi / cảnh báo ở khu kệ ảnh / ổ khóa",
+            return _route(_TIER3, "low", 800, CTX_SHELF, "gỡ lỗi / cảnh báo ở khu kệ ảnh / ổ khóa",
                           f"kệ ảnh có cảnh báo hoặc {failures} lần lỗi: nâng bậc 3 nhưng giữ use_visual_decision", visual=True)
         if _has_stamp_or_lock_open(refs, ctx):
-            return _route(_TIER1, "low", _LITE_LOW_MAX_OUT, CTX_SHELF, "ghép manh mối và mở ổ khóa",
-                          "đã có mã tem hoặc đang mở ổ khóa: bật reasoning_effort=low để tránh nhầm mã", visual=True)
+            return _route(_TIER2, "low", 800, CTX_SHELF, "ghép manh mối và mở ổ khóa",
+                          "đã có mã tem hoặc đang mở ổ khóa: dùng 3.1-flash-lite nhanh & chính xác hơn 2.5-flash-lite low", visual=True)
         return _route(_TIER1, "none", 800, CTX_SHELF, "đọc kệ ảnh bằng công cụ thị giác",
                       "kệ ảnh có nhiều role=img tên ngắn: bật use_visual_decision", visual=True)
 
@@ -170,11 +170,14 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
         return _route(_TIER3 if has_alert else _TIER2, "low", 800, context_id, "đọc hồ sơ & quy chế rồi chọn thiết lập",
                       "suy luận so khớp quy chế")
 
-    # 5) Đăng nhập fallback / mục lục / điều hướng đơn giản: model rẻ nhất.
-    # `2.5-flash-lite` ở mức "low" tiêu ~600-1000 token suy nghĩ TRONG trần đầu ra: trần 600 làm JSON bị cắt
-    # (đo live: 70/93 lời gọi), mỗi lần cắt runtime tự gọi lại và ăn vào trần 3 lời gọi/bước -> để trần 1600.
+    # 5) Đăng nhập fallback / mục lục / điều hướng: dùng `3.1-flash-lite` (low, 800) thay vì `2.5-flash-lite` (low, 1600)
+    # vì đo hộp đen cho thấy `3.1-flash-lite` nhanh hơn gấp đôi (2,06s so với 4,50s), ít token suy nghĩ hơn 5x (130 so với 713)
+    # và suy luận ở phòng mục lục ổn định hơn hẳn trong khi vẫn giữ chi phí dưới ngưỡng thưởng 0,5×T₀.
     if area == CTX_LOGIN:
-        return _route(_TIER2 if has_alert else _TIER1, "low", _LITE_LOW_MAX_OUT, context_id, "điền biểu mẫu đăng nhập theo nhãn",
-                      "biểu mẫu đăng nhập đổi cấu trúc: đọc nhãn thật")
+        return _route(_TIER3 if has_alert else _TIER2, "low", 800, context_id, "điền biểu mẫu đăng nhập theo nhãn",
+                      "biểu mẫu đăng nhập đổi cấu trúc: dùng 3.1-flash-lite nhanh & chính xác")
+    if area == CTX_SHELF:
+        return _route(_TIER3 if has_alert else _TIER2, "low", 800, context_id, "thu thập manh mối và bật nguồn sáng kệ ảnh",
+                      "phòng mục lục: dùng 3.1-flash-lite nhanh & tránh lặp")
     return _route(cheapest_chat_model() if not has_alert else _TIER2, "low", _LITE_LOW_MAX_OUT, context_id,
                   "đọc nhãn và thao tác đồ vật", "bước đơn giản ưu tiên model nhẹ")
