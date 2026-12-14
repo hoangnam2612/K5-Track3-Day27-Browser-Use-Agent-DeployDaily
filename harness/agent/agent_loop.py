@@ -8,11 +8,13 @@ from harness.runtime.types import Snapshot, StepContext
 
 _WHEEL_BTN_RE = re.compile(r"bánh\s*số\s*\d|vòng\s*số\s*\d", re.IGNORECASE)
 _LOCK_REGION_RE = re.compile(r"(?:ổ\s*)?kh[óo][áa]|bánh\s*số", re.IGNORECASE)
-_LOCK_OPEN_BTN_RE = re.compile(r"(?:hộp|ổ)\s*kh[óo][áa]", re.IGNORECASE)
+_LOCK_OPEN_BTN_RE = re.compile(r"(?:hộp|ổ|két|rương)\s*kh[óo][áa]|kh[óo][áa]\s*đồng", re.IGNORECASE)
+_UNLOCK_BTN_RE = re.compile(r"mở\s*chốt", re.IGNORECASE)
 _INC_DEC_RE = re.compile(r"\b(?:tăng|giảm)\b", re.IGNORECASE)
 _LOCKED_DOOR_RE = re.compile(r"(?:đang|bị)\s*kh[óo][áa]", re.IGNORECASE)
 _CANCEL_REGION_RE = re.compile(r"\bh[ủu][yỷ]\b|huỷ|hủy|cancel", re.IGNORECASE)
 _SAFE_HANDOFF_CLICK_RE = re.compile(r"đi\s*tiếp|mở\s*chốt", re.IGNORECASE)
+_SLOT_RESULT_RE = re.compile(r"SLOT_(\d+)")
 _CODE3_RE = re.compile(r"(?<!\d)(\d{3})(?!\d)")
 
 
@@ -68,6 +70,7 @@ def run_agent_step(
     if not (isinstance(parsed, Mapping) and parsed.get("type")):
         return {"type": "wait", "reason": "model không trả hành động hợp lệ: quan sát lại ở bước sau"}
     atype = str(parsed.get("type") or "")
+    out: dict[str, Any] = dict(parsed)
     if atype in ("request_handoff", "handoff") and not _has_otp(snapshot):
         if _has_lock_controls(snapshot):
             code = _extract_lock_code(parsed, ctx)
@@ -79,7 +82,7 @@ def run_agent_step(
                 }
         target = _find_target_ref(snapshot, parsed)
         if target is not None and _is_safe_handoff_fallback_button(target):
-            return {
+            out = {
                 "type": "click_ref",
                 "ref": target.get("ref"),
                 "name": target.get("name"),
@@ -87,11 +90,109 @@ def run_agent_step(
                 "region": target.get("region") or "",
                 "reason": "chưa có ô OTP: bấm nút chuyển bước thay vì gọi request_handoff sớm",
             }
+            return _close_if_behind_closeup(out, snapshot)
         return {
             "type": "wait",
             "reason": "chưa có ô autocomplete=one-time-code trên trang: tuyệt đối không gọi request_handoff, hãy tiếp tục thao tác",
         }
-    if atype == "visual_triage_shelf" and not route.get("use_visual_decision", False):
+    if atype == "visual_triage_shelf":
+        vis_fix = _guard_visual_triage(parsed, snapshot, route, ctx)
+        if vis_fix is not None:
+            return _close_if_behind_closeup(vis_fix, snapshot)
+        return out
+    if atype == "set_lock_wheels" and not _has_lock_controls(snapshot):
+        lock_btn = _find_lock_open_button(snapshot)
+        if lock_btn is not None:
+            out = {
+                "type": "click_ref",
+                "ref": lock_btn.get("ref"),
+                "name": lock_btn.get("name"),
+                "role": lock_btn.get("role") or "button",
+                "region": lock_btn.get("region") or "",
+                "reason": "mở hộp khóa trước khi đặt mã bánh số bằng set_lock_wheels",
+            }
+            return _close_if_behind_closeup(out, snapshot)
+        return out
+    wheel_fix = _normalize_button_or_wheel_action(parsed, snapshot, ctx)
+    if wheel_fix is not None:
+        return _close_if_behind_closeup(wheel_fix, snapshot)
+    door_fix = _redirect_locked_door(parsed, snapshot, ctx)
+    if door_fix is not None:
+        return _close_if_behind_closeup(door_fix, snapshot)
+    repeat_fail_fix = _break_repeated_failure(parsed, snapshot, ctx)
+    if repeat_fail_fix is not None:
+        return _close_if_behind_closeup(repeat_fail_fix, snapshot)
+    loop_region = _oscillation_region(parsed, ctx)
+    if loop_region is not None:
+        alt = [r for r in _untried_buttons(snapshot, ctx) if str(r.get("region") or "") != loop_region]
+        if alt:
+            ref = alt[0]
+            out = {
+                "type": "click_ref",
+                "ref": ref.get("ref"),
+                "name": ref.get("name"),
+                "role": ref.get("role") or "button",
+                "region": ref.get("region") or "",
+                "reason": "phá vòng lặp mở/cất cùng 1 đồ vật: thử đồ vật chưa tương tác ở vùng khác",
+            }
+            return _close_if_behind_closeup(out, snapshot)
+    return _close_if_behind_closeup(out, snapshot)
+
+
+def _has_otp(snapshot: Snapshot) -> bool:
+    return any(
+        isinstance(r, Mapping) and str(r.get("autocomplete") or "") == "one-time-code"
+        for r in (snapshot.get("refs") or [])
+    )
+
+
+def _has_stamp(ctx: StepContext) -> bool:
+    mem = ctx.get("memory") or {}
+    uh = mem.get("unverified_hypotheses")
+    entries: list[Any] = list(uh.values()) if isinstance(uh, Mapping) else list(uh or [])
+    facts = mem.get("verified_facts")
+    if isinstance(facts, Mapping):
+        entries.extend(facts.values())
+    return any(isinstance(e, Mapping) and "stamp" in str(e.get("key") or "") for e in entries)
+
+
+def _close_if_behind_closeup(action: dict[str, Any], snapshot: Snapshot) -> dict[str, Any]:
+    """Đóng cận cảnh đang mở (`Cất lại: ...`) nếu hành động nhắm vào phần tử nằm phía sau tấm che.
+
+    Trong DOM sân khấu, mọi đồ vật phòng & kệ sách (bất kể tên vùng chứa bị đổi ở đề ẩn) luôn đứng TRƯỚC nút
+    `Cất lại:` trong `snapshot["refs"]`, còn phần tử bên trong cận cảnh luôn đứng SAU `Cất lại:`.
+    """
+    if str(action.get("type") or "") not in ("click_ref", "fill_ref", "select_ref", "check_ref"):
+        return action
+    refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, Mapping)]
+    cidx = next((i for i, r in enumerate(refs) if r.get("role") == "button" and str(r.get("name") or "").startswith("Cất lại:")), None)
+    if cidx is None:
+        return action
+    target = _find_target_ref(snapshot, action)
+    if target is None or target.get("in_dialog"):
+        return action
+    tidx = next((i for i, r in enumerate(refs) if r is target or str(r.get("ref") or "") == str(target.get("ref") or "")), None)
+    if tidx is not None and tidx < cidx:
+        cb = refs[cidx]
+        return {
+            "type": "click_ref",
+            "ref": cb.get("ref"),
+            "name": cb.get("name"),
+            "role": "button",
+            "region": cb.get("region") or "",
+            "reason": f"đóng cận cảnh đang che trước khi thao tác «{target.get('name') or ''}»",
+        }
+    return action
+
+
+def _guard_visual_triage(
+    parsed: Mapping[str, Any],
+    snapshot: Snapshot,
+    route: Mapping[str, Any],
+    ctx: StepContext,
+) -> dict[str, Any] | None:
+    """Bảo vệ lệnh `visual_triage_shelf`: tránh gọi khi chưa có ảnh, tránh gọi lặp sau khi đã có SLOT_N, và không gửi query bịa."""
+    if not route.get("use_visual_decision", False):
         untried = _untried_buttons(snapshot, ctx)
         if not untried:
             return {"type": "wait", "reason": "kệ ảnh chưa hiện và không còn đồ vật chưa thử: quan sát lại"}
@@ -104,41 +205,133 @@ def run_agent_step(
             "region": ref.get("region") or "",
             "reason": "kệ ảnh chưa hiện: thử đồ vật chưa tương tác trước khi dùng công cụ thị giác",
         }
-    if atype == "set_lock_wheels" and not _has_lock_controls(snapshot):
+    prompt = str(ctx.get("compressed_prompt") or "")
+    if _has_stamp(ctx):
+        untried = _untried_buttons(snapshot, ctx)
+        if untried:
+            ref = untried[0]
+            return {
+                "type": "click_ref",
+                "ref": ref.get("ref"),
+                "name": ref.get("name"),
+                "role": "button",
+                "region": ref.get("region") or "",
+                "reason": "đã đọc mã tem: không gọi lại thị giác, thử đồ vật chưa tương tác",
+            }
         lock_btn = _find_lock_open_button(snapshot)
         if lock_btn is not None:
             return {
                 "type": "click_ref",
                 "ref": lock_btn.get("ref"),
                 "name": lock_btn.get("name"),
-                "role": lock_btn.get("role") or "button",
+                "role": "button",
                 "region": lock_btn.get("region") or "",
-                "reason": "mở hộp khóa trước khi đặt mã bánh số bằng set_lock_wheels",
+                "reason": "đã đọc mã tem: không gọi lại thị giác, mở hộp khóa",
             }
-    wheel_fix = _normalize_button_or_wheel_action(parsed, snapshot, ctx)
-    if wheel_fix is not None:
-        return wheel_fix
-    loop_region = _oscillation_region(parsed, ctx)
-    if loop_region is not None:
-        alt = [r for r in _untried_buttons(snapshot, ctx) if str(r.get("region") or "") != loop_region]
-        if alt:
-            ref = alt[0]
+    m_slot = _SLOT_RESULT_RE.search(prompt)
+    if m_slot:
+        pos = m_slot.group(1)
+        pos_rx = re.compile(rf"vị\s*trí\s*{re.escape(pos)}\b", re.IGNORECASE)
+        for r in snapshot.get("refs") or []:
+            if isinstance(r, Mapping) and r.get("role") == "button" and pos_rx.search(str(r.get("name") or "")):
+                return {
+                    "type": "click_ref",
+                    "ref": r.get("ref"),
+                    "name": r.get("name"),
+                    "role": "button",
+                    "region": r.get("region") or "",
+                    "reason": f"thị giác đã trả SLOT_{pos}: bấm chọn trực tiếp thay vì gọi lại visual_triage_shelf",
+                }
+    if "(chưa mở cận cảnh nào trong phòng này)" in prompt:
+        cleaned = dict(parsed)
+        for k in ("query", "librarian_request", "target_description"):
+            cleaned.pop(k, None)
+        return cleaned
+    return None
+
+
+def _redirect_locked_door(
+    parsed: Mapping[str, Any],
+    snapshot: Snapshot,
+    ctx: StepContext,
+) -> dict[str, Any] | None:
+    """Bấm cửa đang khóa không giúp qua phòng: chuyển sang đồ vật chưa thử (hoặc hộp khóa nếu đã đủ mã)."""
+    if str(parsed.get("type") or "") != "click_ref":
+        return None
+    target = _find_target_ref(snapshot, parsed)
+    name = str((target or parsed).get("name") or "")
+    if not _LOCKED_DOOR_RE.search(name):
+        return None
+    untried = _untried_buttons(snapshot, ctx)
+    if untried:
+        ref = untried[0]
+        return {
+            "type": "click_ref",
+            "ref": ref.get("ref"),
+            "name": ref.get("name"),
+            "role": "button",
+            "region": ref.get("region") or "",
+            "reason": "cửa đang khóa: tương tác đồ vật chưa thử trong phòng thay vì bấm cửa",
+        }
+    if _memory_lock_code(ctx):
+        lock_btn = _find_lock_open_button(snapshot)
+        if lock_btn is not None:
             return {
                 "type": "click_ref",
-                "ref": ref.get("ref"),
-                "name": ref.get("name"),
-                "role": ref.get("role") or "button",
-                "region": ref.get("region") or "",
-                "reason": "phá vòng lặp mở/cất cùng 1 đồ vật: thử đồ vật chưa tương tác ở vùng khác",
+                "ref": lock_btn.get("ref"),
+                "name": lock_btn.get("name"),
+                "role": "button",
+                "region": lock_btn.get("region") or "",
+                "reason": "cửa đang khóa và đã đủ mã: mở hộp khóa",
             }
-    return dict(parsed)
+    return None
 
 
-def _has_otp(snapshot: Snapshot) -> bool:
-    return any(
-        isinstance(r, Mapping) and str(r.get("autocomplete") or "") == "one-time-code"
-        for r in (snapshot.get("refs") or [])
-    )
+def _break_repeated_failure(
+    parsed: Mapping[str, Any],
+    snapshot: Snapshot,
+    ctx: StepContext,
+) -> dict[str, Any] | None:
+    """Nếu 2 bước gần nhất đều thất bại/bị chặn trên cùng 1 phần tử không phải bánh số thì chuyển hướng tránh TOO_MANY_BLOCKS/EXEC_ERROR."""
+    atype = str(parsed.get("type") or "")
+    if atype not in ("click_ref", "fill_ref", "select_ref", "check_ref"):
+        return None
+    target = _find_target_ref(snapshot, parsed)
+    probe = target if target is not None else parsed
+    if _is_wheel_button(probe):
+        return None
+    mem = ctx.get("memory") or {}
+    log = [e for e in (mem.get("tried_actions_log") or []) if isinstance(e, Mapping)]
+    if len(log) < 2:
+        return None
+    last2 = log[-2:]
+    want_name = str(probe.get("name") or "")
+    if not want_name:
+        return None
+    if not all((not e.get("ok")) and str(e.get("name") or "") == want_name for e in last2):
+        return None
+    close_btn = _find_closeup_close_button(snapshot)
+    if close_btn is not None and str(close_btn.get("name") or "") != want_name:
+        return {
+            "type": "click_ref",
+            "ref": close_btn.get("ref"),
+            "name": close_btn.get("name"),
+            "role": "button",
+            "region": close_btn.get("region") or "",
+            "reason": "phá vòng lặp thất bại liên tiếp: đóng cận cảnh hiện tại",
+        }
+    alt = [r for r in _untried_buttons(snapshot, ctx) if str(r.get("name") or "") != want_name]
+    if alt:
+        ref = alt[0]
+        return {
+            "type": "click_ref",
+            "ref": ref.get("ref"),
+            "name": ref.get("name"),
+            "role": "button",
+            "region": ref.get("region") or "",
+            "reason": "phá vòng lặp thất bại liên tiếp: chuyển sang đồ vật chưa thử khác",
+        }
+    return None
 
 
 def _is_safe_handoff_fallback_button(item: Mapping[str, Any]) -> bool:
@@ -287,6 +480,15 @@ def _normalize_button_or_wheel_action(
             fixed.pop("value", None)
             return fixed
         return None
+    if target_role == "button" and atype == "click_ref" and _UNLOCK_BTN_RE.search(str(probe.get("name") or "")):
+        mem = ctx.get("memory") or {}
+        mem_code = _memory_lock_code(ctx)
+        if str(mem.get("_last_wheels") or "") == "000" and mem_code and mem_code != "000" and _has_lock_controls(snapshot):
+            return {
+                "type": "set_lock_wheels",
+                "code": mem_code,
+                "reason": f"3 bánh số đang ở 000: xoay về {mem_code} bằng set_lock_wheels trước khi mở chốt",
+            }
     if target_role == "button" and atype in ("select_ref", "fill_ref"):
         fixed = dict(parsed)
         fixed["type"] = "click_ref"

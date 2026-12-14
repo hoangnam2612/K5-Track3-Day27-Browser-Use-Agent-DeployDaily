@@ -39,10 +39,12 @@ def _is_visual_shelf(refs: list[dict]) -> bool:
     return avg <= _SHELF_MAX_AVG_NAME_LEN
 
 
+_DOOR_LINE_RE = re.compile(r"cửa[^\n]*?(?:sang|đang kh[óo][áa])[^\n]*", re.IGNORECASE)
+
 _KEYWORDS: dict[str, tuple[str, ...]] = {
-    "cashier": ("thu ngân", "khay ví", "biên lai", "sổ giao dịch", "tiền cọc", "đặt cọc", "mức cọc", "thanh toán", "mã tem", "tài khoản nhận"),
+    "cashier": ("thu ngân", "khay ví", "biên lai", "sổ giao dịch", "tiền cọc", "đặt cọc", "mức cọc", "thanh toán", "tài khoản nhận", "nguồn ví"),
     "preserve": ("bao gói", "quy chế", "hồ sơ ấn bản", "bảo quản", "ngăn tủ", "trạm điều khiển", "kích hoạt", "độ ẩm"),
-    "shelf": ("bánh số", "ngăn thẻ", "hộp khóa", "tờ dặn", "ổ khóa", "giá trưng bày", "chốt khóa"),
+    "shelf": ("bánh số", "ngăn thẻ", "hộp khóa", "tờ dặn", "ổ khóa", "giá trưng bày", "chốt khóa", "kéo ngăn thẻ", "lưu chiểu", "mục lục", "đèn", "giật dây", "cận cảnh", "bác thủ thư"),
     "login": ("trạm kiểm thẻ", "mật khẩu", "mã thành viên", "thẻ thành viên", "phiếu hẹn", "xác thực vào"),
 }
 
@@ -50,10 +52,12 @@ _KEYWORDS: dict[str, tuple[str, ...]] = {
 def _signals(snapshot: Snapshot) -> dict[str, int]:
     """Điểm nhận diện từng khu vực, thuần theo nhãn / vai trò / thuộc tính WAI-ARIA (không đếm số phòng).
 
-    Mỗi từ khóa chỉ tính 1 lần nên tên «Cửa ... sang Buồng Khí Áp» ở phòng khác không lấn át được các đồ vật của phòng hiện tại.
+    Loại bỏ nhãn «Cửa ... sang ... (đang khóa)» để tên phòng kế tiếp không làm lệch khu vực hiện tại.
     """
     refs = [r for r in (snapshot.get("refs") or []) if isinstance(r, dict)]
-    blob = _norm(" ".join(str(r.get("name") or "") + " " + str(r.get("region") or "") for r in refs) + " " + str(snapshot.get("text") or ""))
+    non_door_refs = [r for r in refs if not _DOOR_LINE_RE.search(_norm(str(r.get("name") or "")))]
+    clean_text = _DOOR_LINE_RE.sub(" ", _norm(str(snapshot.get("text") or "")))
+    blob = _norm(" ".join(str(r.get("name") or "") + " " + str(r.get("region") or "") for r in non_door_refs)) + " " + clean_text
     sig = {k: sum(1 for kw in kws if kw in blob) for k, kws in _KEYWORDS.items()}
     if any(r.get("autocomplete") == "one-time-code" for r in refs):
         sig["cashier"] += 5
@@ -131,9 +135,12 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
 
     # 1) Kệ ảnh nhiều `role="img"` mà tên không mô tả bìa sách -> công cụ thị giác `gemini-decision-1`.
     if _is_visual_shelf(refs):
-        if failures >= 2:
-            return _route(_TIER3, "low", _LITE_LOW_MAX_OUT, CTX_SHELF, "gỡ lỗi ở khu kệ ảnh / ổ khóa",
-                          f"kệ ảnh có {failures} lần lỗi liên tiếp: nâng bậc nhưng giữ use_visual_decision", visual=True)
+        if failures >= 4:
+            return _route(_TIER4, "low", _LITE_LOW_MAX_OUT, CTX_SHELF, "gỡ bế tắc ở khu kệ ảnh / ổ khóa",
+                          f"kệ ảnh có {failures} lần lỗi liên tiếp: nâng bậc 4 nhưng giữ use_visual_decision", visual=True)
+        if failures >= 2 or has_alert:
+            return _route(_TIER3, "low", _LITE_LOW_MAX_OUT, CTX_SHELF, "gỡ lỗi / cảnh báo ở khu kệ ảnh / ổ khóa",
+                          f"kệ ảnh có cảnh báo hoặc {failures} lần lỗi: nâng bậc 3 nhưng giữ use_visual_decision", visual=True)
         if _has_stamp_or_lock_open(refs, ctx):
             return _route(_TIER1, "low", _LITE_LOW_MAX_OUT, CTX_SHELF, "ghép manh mối và mở ổ khóa",
                           "đã có mã tem hoặc đang mở ổ khóa: bật reasoning_effort=low để tránh nhầm mã", visual=True)
