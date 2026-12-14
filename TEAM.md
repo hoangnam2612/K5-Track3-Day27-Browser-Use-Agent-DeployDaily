@@ -1,9 +1,6 @@
-# Tên nhóm: DeployDaily
+# Team: DeployDaily
 
-
-| Họ tên | Email @vinuni.edu.vn | Mã học viên |
+| Name | VinUni email | Student ID |
 |---|---|---|
-| Hoàng Hải Nam | 26ai.namhh2@vinuni.edu.vn| 2A202603694|
-| Phạm Thành Tùng | 26ai.tungpt3@vinuni.edu.vn| 2A202603695|
-| Hoàng Hải Nam | 26ai.namhh2@vinuni.edu.vn | 2A202603694 |
-| Phạm Thanh Tùng | 26ai.tungpt3@vinuni.edu.vn | 2A202603695 |
+| Hoang Hai Nam | 26ai.namhh2@vinuni.edu.vn | 2A202603694 |
+| Pham Thanh Tung | 26ai.tungpt3@vinuni.edu.vn | 2A202603695 |
